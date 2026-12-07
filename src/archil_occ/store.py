@@ -107,9 +107,9 @@ class Store:
         """Create a fresh disk and start versioning it."""
         region = kw.get("region") or os.environ.get("ARCHIL_REGION") or "aws-us-east-1"
         archil.configure(region=region)
+        tools = ensure_tools_disk(region)  # before creating the disk, so a failure here leaks nothing
         disk = archil.create_disk(name=name).disk
-        store = cls(disk.id, ensure_tools_disk(), **kw)
-        return store
+        return cls(disk.id, tools, **kw)
 
     def checkpoint_name(self, version: int) -> str:
         return f"{self.prefix}-v{version}"
@@ -359,6 +359,13 @@ def ensure_tools_disk(region: str | None = None, force: bool = False) -> str:
         disk = archil.create_disk(name=TOOLS_DISK_NAME).disk
     helper = resources.files("archil_occ").joinpath("vm/occ_vm.py").read_text()
     stamp = TOOLS_VERSION + "-" + hashlib.sha256(helper.encode()).hexdigest()[:12]
+    if not force:
+        # Fast path on a read-only mount: a write mount takes an exclusive checkout of the disk,
+        # so concurrent processes starting together would otherwise fail each other's exec.
+        r = archil.exec(disks={"t": archil.ExecMountSpec(disk=disk.id, read_only=True)},
+                        command="cat /mnt/archil/t/VERSION 2>/dev/null")
+        if r.stdout.strip() == stamp:
+            return disk.id
     cmd = f"""set -e
 cd /mnt/archil/t
 if [ "$(cat VERSION 2>/dev/null)" = "{stamp}" ] && [ -z "{'1' if force else ''}" ]; then echo up-to-date; exit 0; fi

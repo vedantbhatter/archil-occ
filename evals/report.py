@@ -52,9 +52,9 @@ def main(path):
         else:
             groups[key].append(r)
     order = {"serial": 0, "write-only": 1, "strict": 2, "resume": 3}
-    print("| Model | Mode | Trials | Head correct | Tasks committed | First-try commits | Attempts per task "
+    print("| Scenario | Model | Mode | Trials | Head correct | Tasks committed | First-try commits | Attempts per task "
           "| Wall s | Speedup vs serial | Exec calls | LLM cost $ |")
-    print("|---|---|---|---|---|---|---|---|---|---|---|")
+    print("|---|---|---|---|---|---|---|---|---|---|---|---|")
     for (sc, model, mode), rs in sorted(groups.items(), key=lambda kv: (kv[0][0], kv[0][1], order[kv[0][2]])):
         n = len(rs)
         tasks = sum(r["n_tasks"] for r in rs)
@@ -62,7 +62,7 @@ def main(path):
         speed = "-"
         if serial and mode != "serial":
             speed = f"{statistics.mean(r['wall_s'] for r in serial) / statistics.mean(r['wall_s'] for r in rs):.2f}x"
-        print(f"| {model} | {mode} | {n} | {pct(sum(r['correct'] for r in rs), n)} "
+        print(f"| {sc} | {model} | {mode} | {n} | {pct(sum(r['correct'] for r in rs), n)} "
               f"| {pct(sum(r['committed'] for r in rs), tasks)} | {pct(sum(r['first_try'] for r in rs), tasks)} "
               f"| {fmt([r['attempts'] / r['n_tasks'] for r in rs], 2)} | {fmt([r['wall_s'] for r in rs])} | {speed} "
               f"| {fmt([r['exec_calls'] for r in rs], 0)} | {fmt([r['llm_cost_usd'] for r in rs], 3)} |")
@@ -76,7 +76,7 @@ def main(path):
     if fails:
         print("\nFailed acceptance checks (count of trials):")
         for key in sorted(fails, key=lambda k: (k[0], k[1], order[k[2]])):
-            print(f"- {key[1]} / {key[2]}: " + ", ".join(f"{n} x{c}" for n, c in sorted(fails[key].items())))
+            print(f"- {key[0]} / {key[1]} / {key[2]}: " + ", ".join(f"{n} x{c}" for n, c in sorted(fails[key].items())))
     if errors:
         print("\nTrials that errored (excluded): " + ", ".join(f"{k[1]}/{k[2]} x{v}" for k, v in errors.items()))
 

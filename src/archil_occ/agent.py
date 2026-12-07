@@ -26,7 +26,7 @@ pytest): files in the repository persist between calls, but nothing else does \
 (no shell variables, no /tmp, no cd). Do not use git and do not install packages.
 
 Work in small steps: look at the relevant files, make the change, and run the \
-tests with `python3 -m unittest discover -s tests -q` before finishing. Keep the \
+tests with `{test_cmd}` before finishing. {test_note} Keep the \
 change focused on the task. When you are done, reply with a one-paragraph summary \
 and no tool call."""
 
@@ -101,13 +101,17 @@ call when done.
 {delta}"""
 
 
+DEFAULT_TEST_CMD = "python3 -m unittest discover -s tests -q"
+
+
 def run_agent(txn: Txn, prompt: str, *, model: str = DEFAULT_MODEL, max_steps: int = 25,
-              max_tokens: int = 4096, resume: AgentRun | None = None, delta: str = "") -> AgentRun:
+              max_tokens: int = 4096, resume: AgentRun | None = None, delta: str = "",
+              test_cmd: str = DEFAULT_TEST_CMD, test_note: str = "") -> AgentRun:
     """Run the agent on a transaction. With `resume`, continue an earlier conversation
     on a rebased transaction, telling the model what changed underneath it."""
     if resume is None:
         run = AgentRun(model=model)
-        run.messages = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": prompt}]
+        run.messages = [{"role": "system", "content": SYSTEM.format(test_cmd=test_cmd, test_note=test_note)}, {"role": "user", "content": prompt}]
     else:
         run = resume
         run.resumes += 1

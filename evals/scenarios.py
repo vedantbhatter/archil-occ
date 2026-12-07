@@ -76,6 +76,89 @@ SHOP_TASKS = {
                 "package (one line each, with its signature), plus the current sales tax rate.",
 }
 
+def _pkg(name, body):
+    return 'import sys; sys.path.insert(0, "pkgs/%s")\n' % name + body
+
+
+MONO_CHECKS = {
+    "slug": _pkg("slug", """
+from slug import slugify
+assert slugify("Hello, World!") == "hello-world"
+assert slugify("Hello World Again", max_len=11) == "hello-world"
+assert slugify("abc def", max_len=4) == "abc"
+"""),
+    "roman": _pkg("roman", """
+from roman import from_roman, to_roman
+assert from_roman("XIV") == 14 and from_roman(to_roman(1994)) == 1994
+try: from_roman("XYZ")
+except ValueError: pass
+else: raise AssertionError("no ValueError")
+"""),
+    "duration": _pkg("duration", """
+from duration import parse_duration
+assert parse_duration("1h30m") == 5400 and parse_duration("1h1m1s") == 3661 and parse_duration("45s") == 45
+"""),
+    "semver": _pkg("semver", """
+from semver import bump
+assert (bump("1.2.3", "major"), bump("1.2.3", "minor"), bump("1.2.3", "patch")) == ("2.0.0", "1.3.0", "1.2.4")
+try: bump("1.2.3", "build")
+except ValueError: pass
+else: raise AssertionError("no ValueError")
+"""),
+    "stats": _pkg("stats", """
+from stats import median
+assert median([3, 1, 2]) == 2 and median([4, 1, 3, 2]) == 2.5
+try: median([])
+except ValueError: pass
+else: raise AssertionError("no ValueError")
+"""),
+    "wrap": _pkg("wrap", """
+from wrap import wrap
+assert wrap("aaa bbb", 7) == ["aaa bbb"], wrap("aaa bbb", 7)
+assert wrap("aaa bbb c", 7) == ["aaa bbb", "c"]
+"""),
+    "_tests": """
+import os, subprocess, sys
+for pkg in sorted(os.listdir("pkgs")):
+    r = subprocess.run([sys.executable, "-B", "-m", "unittest", "-q"], cwd=os.path.join("pkgs", pkg),
+                       capture_output=True, text=True)
+    assert r.returncode == 0, pkg + ": " + r.stderr[-300:]
+""",
+}
+
+# Evaluated at the index task's own commit version (see SHOP_CHECKS_AT_COMMIT).
+MONO_CHECKS_AT_COMMIT = {
+    "index": """
+import importlib.util, os
+doc = open("docs/INDEX.md").read()
+for pkg in sorted(os.listdir("pkgs")):
+    spec = importlib.util.spec_from_file_location(pkg, os.path.join("pkgs", pkg, pkg + ".py"))
+    mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
+    for name, obj in vars(mod).items():
+        if not name.startswith("_") and callable(obj) and getattr(obj, "__module__", None) == pkg:
+            assert name in doc, "missing %s.%s" % (pkg, name)
+""",
+}
+
+MONO_TASKS = {
+    "slug":     "In pkgs/slug, add an optional `max_len=None` parameter to slugify(): when given, the slug is "
+                "truncated to at most max_len characters and must not end with a hyphen. Add tests.",
+    "roman":    "In pkgs/roman, add `from_roman(text)` that converts a Roman numeral string to an integer and "
+                "raises ValueError if the string contains characters that are not Roman numerals. Add tests.",
+    "duration": "In pkgs/duration, parse_duration() ignores minutes: \"1h30m\" returns 3600 instead of 5400. "
+                "Fix it and add a regression test.",
+    "semver":   "In pkgs/semver, add `bump(version, part)` where part is \"major\", \"minor\" or \"patch\"; it "
+                "returns the bumped version string (lower parts reset to 0) and raises ValueError for any other "
+                "part. Add tests.",
+    "stats":    "In pkgs/stats, add `median(values)` (the mean of the two middle values for an even count) that "
+                "raises ValueError on an empty sequence. Add tests.",
+    "wrap":     "In pkgs/wrap, wrap() breaks lines one character too early: a line of exactly `width` characters "
+                "should be allowed. Fix it and add a regression test.",
+    # the one cross-cutting task
+    "index":    "Write docs/INDEX.md listing every public function of every package under pkgs/, one line each "
+                "with its signature and a short description.",
+}
+
 SCENARIOS = {
     "shop": {
         "seed_dir": str(ROOT / "examples" / "shop_seed"),
@@ -83,5 +166,15 @@ SCENARIOS = {
         "checks": SHOP_CHECKS,
         "checks_at_commit": SHOP_CHECKS_AT_COMMIT,
         "ignore": ["__pycache__", "*.pyc"],
+    },
+    # Six independent single-package tasks plus one cross-cutting reader: conflicts should be rare.
+    "mono": {
+        "seed_dir": str(ROOT / "examples" / "mono_seed"),
+        "tasks": MONO_TASKS,
+        "checks": MONO_CHECKS,
+        "checks_at_commit": MONO_CHECKS_AT_COMMIT,
+        "ignore": ["__pycache__", "*.pyc"],
+        "test_cmd": "cd pkgs/<name> && python3 -m unittest -q",
+        "test_note": "Only run the tests of the package you changed.",
     },
 }

@@ -16,6 +16,7 @@ import json
 import pathlib
 import time
 import traceback
+import uuid
 
 import archil
 
@@ -57,10 +58,11 @@ def run_trial(scenario_name, mode, model, trial, keep_disk=False):
            "n_tasks": len(sc["tasks"]), "started": time.time()}
     store = None
     try:
-        store = Store.create(f"occ-eval-{int(time.time() * 1000)}", ignore=sc["ignore"],
+        store = Store.create(f"occ-eval-{uuid.uuid4().hex[:12]}", ignore=sc["ignore"],
                              check_reads=mode != "write-only")
         store.init(seed_dir=sc["seed_dir"])
-        tasks = {n: agent_task(p, model=model) for n, p in sc["tasks"].items()}
+        kw = {k: sc[k] for k in ("test_cmd", "test_note") if k in sc}
+        tasks = {n: agent_task(p, model=model, **kw) for n, p in sc["tasks"].items()}
         t0 = time.time()
         if mode == "serial":
             outcomes = [run_task(store, n, t) for n, t in tasks.items()]
