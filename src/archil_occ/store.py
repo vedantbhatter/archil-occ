@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import io
 import json
 import os
+import tarfile
 import threading
 import time
 import uuid
@@ -108,9 +110,14 @@ class Store:
     def head(self) -> str:
         return self.checkpoint_name(self.version)
 
-    def init(self, seed_command: str | None = None) -> None:
-        """Optionally run a seed command on the root, then take the v0 checkpoint."""
+    def init(self, seed_command: str | None = None, seed_dir: str | None = None) -> None:
+        """Optionally seed the root (a shell command or a local directory), then take the v0 checkpoint."""
         cmd = f"cd {W} && archil checkpoints create {W} {self.checkpoint_name(0)}"
+        if seed_dir:
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+                tar.add(seed_dir, arcname=".", filter=lambda ti: None if "__pycache__" in ti.name else ti)
+            seed_command = f"echo {base64.b64encode(buf.getvalue()).decode()} | base64 -d | tar xz --no-same-owner"
         if seed_command:
             cmd = f"cd {W} && ( {seed_command}\n) && archil checkpoints create {W} {self.checkpoint_name(0)}"
         r = self._exec(self.disk_id, cmd)

@@ -8,7 +8,7 @@ from typing import Callable
 
 from .store import CommitResult, Store, Txn
 
-Task = Callable[[Txn], None]
+Task = Callable[[Txn], object]
 
 
 @dataclass
@@ -16,6 +16,8 @@ class Attempt:
     base_version: int
     result: CommitResult
     seconds: float
+    info: object = None   # whatever the task returned (e.g. an AgentRun)
+    trace_ok: bool = True
 
 
 @dataclass
@@ -33,9 +35,9 @@ def run_task(store: Store, name: str, task: Task, max_retries: int = 3) -> TaskO
     for _ in range(max_retries + 1):
         t0 = time.time()
         txn = store.begin()
-        task(txn)
+        info = task(txn)
         res = store.commit(txn)
-        out.attempts.append(Attempt(txn.base_version, res, time.time() - t0))
+        out.attempts.append(Attempt(txn.base_version, res, time.time() - t0, info, txn.trace_ok))
         if res.committed:
             break
     return out
