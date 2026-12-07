@@ -20,7 +20,7 @@ class FakeStore:
         self.calls.append("begin")
         return FakeTxn(self.version)
 
-    def rebase(self, txn, conflicts):
+    def rebase(self, txn):
         assert self.resume_lock.locked()
         self.calls.append("rebase")
         return FakeTxn(self.version), "DELTA"
@@ -66,3 +66,13 @@ def test_write_write_and_plain_tasks_rerun():
 def test_gives_up_after_max_retries():
     out = run_task(FakeStore([STALE] * 3), "t", Resumable(), max_retries=2)
     assert len(out.attempts) == 3 and not out.committed
+
+
+def test_rebase_impossible_falls_back_to_rerun():
+    from archil_occ.store import RebaseImpossible
+    store = FakeStore([STALE, []])
+    def boom(txn):
+        raise RebaseImpossible("ww")
+    store.rebase = boom
+    out = run_task(store, "t", Resumable())
+    assert [a.kind for a in out.attempts] == ["run", "run"] and out.committed

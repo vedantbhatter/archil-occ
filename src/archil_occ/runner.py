@@ -6,7 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Callable
 
-from .store import CommitResult, Store, Txn
+from .store import CommitResult, RebaseImpossible, Store, Txn
 
 Task = Callable[[Txn], object]
 
@@ -54,10 +54,14 @@ def run_task(store: Store, name: str, task: Task, max_retries: int = 3,
             # earlier resumer's commit, so N conflicting tasks cost at most N resumes instead of
             # invalidating each other in rounds. First-run commits are not blocked by this lock.
             with store.resume_lock:
-                txn, delta = store.rebase(txn, conflicts)
-                info, kind = task.resume(txn, info, delta), "resume"
-                res = store.commit(txn)
-        else:
+                try:
+                    txn, delta = store.rebase(txn)
+                except RebaseImpossible:
+                    txn = None
+                else:
+                    info, kind = task.resume(txn, info, delta), "resume"
+                    res = store.commit(txn)
+        if txn is None or not can_resume:
             txn = store.begin()
             info, kind = task(txn), "run"
             res = store.commit(txn)

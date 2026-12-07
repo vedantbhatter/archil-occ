@@ -10,19 +10,9 @@ import time
 
 from archil_occ import Store, agent_task, run_parallel, run_task
 
-TASKS = {
-    "discount": "Add a function `discount(cents, pct)` to shop/pricing.py that returns the price after "
-                "taking `pct` percent off, rounded to the nearest cent, and raises ValueError unless "
-                "0 <= pct <= 100. Add tests for it to tests/test_pricing.py.",
-    "restock":  "Add a method `restock(item, qty)` to Inventory in shop/inventory.py that increases the "
-                "stock of an item (creating it if missing) and raises ValueError if qty <= 0. Add tests "
-                "to tests/test_inventory.py.",
-    "cart-bug": "Cart.subtotal() in shop/cart.py ignores quantity. Fix it and add a regression test to "
-                "tests/test_cart.py.",
-    "tax":      "Sales tax is changing from 8% to 10%. Update config.json and the mention in README.md.",
-    "api-docs": "Write docs/API.md documenting every public function, class and method in the shop/ "
-                "package (one line each, with its signature), plus the current sales tax rate.",
-}
+import sys
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "evals"))
+from scenarios import SHOP_TASKS as TASKS  # noqa: E402
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--model", default="anthropic/claude-sonnet-5.5")

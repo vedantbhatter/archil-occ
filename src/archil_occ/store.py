@@ -38,6 +38,10 @@ class OccError(RuntimeError):
     pass
 
 
+class RebaseImpossible(OccError):
+    """The transaction now has a write-write conflict with the head; its work must be redone."""
+
+
 @dataclass
 class Stats:
     exec_calls: int = 0
@@ -168,8 +172,8 @@ class Store:
 
     # ---- transactions ------------------------------------------------------
 
-    def begin(self) -> "Txn":
-        base = self.version
+    def begin(self, base: int | None = None) -> "Txn":
+        base = self.version if base is None else base
         if base < 0:
             raise OccError("call init() first")
         name = f"{self.prefix}-t{base}-{uuid.uuid4().hex[:8]}"
@@ -252,7 +256,7 @@ class Store:
                      f"archil checkpoints create {W} {self.checkpoint_name(new_version)}",
                      f"HEAD MAY BE DIRTY: apply for v{new_version}")
 
-    def rebase(self, txn: "Txn", conflicts: list[Conflict]) -> tuple["Txn", str]:
+    def rebase(self, txn: "Txn") -> tuple["Txn", str]:
         """Move an aborted transaction onto the current head instead of discarding it.
 
         Forks a new branch from the head, replays the old write set onto it, and
@@ -264,9 +268,15 @@ class Store:
         bases are still valid observations, and the caller is expected to show
         the returned diff to whoever produced the writes, which re-reads the rest.
         """
+        # Conflicts are recomputed against everything committed up to the new base: more may
+        # have landed since the failed commit, and the caller must be shown all of it.
+        with self._commit_lock:
+            base = self.version
+            since = [(v, ws) for v, ws in self.log if txn.base_version < v <= base]
+        conflicts = validate(txn.reads if self.check_reads else ReadSet(), txn.seal(), since, self.ignore)
         if any(c.reason == "write-write" for c in conflicts):
-            raise OccError("cannot rebase over a write-write conflict")
-        new = self.begin()
+            raise RebaseImpossible("write-write conflict with the head")
+        new = self.begin(base)
         paths = sorted({c.other_path for c in conflicts})
         diffs = []
         for p in paths:
@@ -277,6 +287,17 @@ class Store:
         new.reads = txn.reads
         new.rebased_from = txn.base_version
         return new, delta[:24_000]
+
+    def read_at(self, version: int, command: str) -> ExecOutput:
+        """Run an untraced, read-only command against the committed state at `version`
+        (via a throwaway branch of that checkpoint)."""
+        self.stats.add_api()
+        b = self.disk.create_branch(f"{self.prefix}-at{version}-{uuid.uuid4().hex[:6]}",
+                                    self.checkpoint_name(version))
+        r = archil.exec(disks={"w": archil.ExecMountSpec(disk=b.filesystem_id, read_only=True)},
+                        command=f"cd {W} && {command}")
+        self.stats.add_exec(r.timing.total_ms)
+        return ExecOutput(r.exit_code, r.stdout, r.stderr)
 
     def read_head(self, command: str) -> ExecOutput:
         """Run an untraced, read-only command against the live root (for inspection)."""
