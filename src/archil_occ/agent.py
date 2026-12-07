@@ -56,6 +56,8 @@ class AgentRun:
     finished: bool = False
     summary: str = ""
     commands: list[str] = field(default_factory=list)
+    resumes: int = 0
+    messages: list[dict] = field(default_factory=list, repr=False)
 
 
 def _chat(client: httpx.Client, body: dict) -> dict:
@@ -86,10 +88,33 @@ def _clip(s: str, n: int = 6000) -> str:
     return s if len(s) <= n else s[: n // 2] + f"\n...[{len(s) - n} chars clipped]...\n" + s[-n // 2:]
 
 
+RESUME = """While you were working, other people committed changes to this repository. \
+Your edits have been re-applied on top of the latest version, so the working tree now \
+contains both. Below is a diff of what changed underneath you in files you had looked at \
+(your own edits are not shown).
+
+Decide whether your work is still correct and complete given these changes. If it needs \
+updating, update it; if you ran tests before, run them again. Do not redo work that is \
+still valid and do not revert the other changes. Reply with a short summary and no tool \
+call when done.
+
+{delta}"""
+
+
 def run_agent(txn: Txn, prompt: str, *, model: str = DEFAULT_MODEL, max_steps: int = 25,
-              max_tokens: int = 4096) -> AgentRun:
-    run = AgentRun(model=model)
-    messages = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": prompt}]
+              max_tokens: int = 4096, resume: AgentRun | None = None, delta: str = "") -> AgentRun:
+    """Run the agent on a transaction. With `resume`, continue an earlier conversation
+    on a rebased transaction, telling the model what changed underneath it."""
+    if resume is None:
+        run = AgentRun(model=model)
+        run.messages = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": prompt}]
+    else:
+        run = resume
+        run.resumes += 1
+        run.finished = False
+        run.messages.append({"role": "user", "content": RESUME.format(delta=delta or "(no textual diff available)")})
+        max_steps += run.steps
+    messages = run.messages
     headers = {"Authorization": f"Bearer {os.environ['OPENROUTER_API_KEY']}"}
     with httpx.Client(timeout=180, headers=headers) as client:
         while run.steps < max_steps:
@@ -129,8 +154,14 @@ def run_agent(txn: Txn, prompt: str, *, model: str = DEFAULT_MODEL, max_steps: i
     return run
 
 
-def agent_task(prompt: str, **kw):
-    """Wrap a prompt as a runner task: Task(txn) -> AgentRun."""
-    def task(txn: Txn) -> AgentRun:
-        return run_agent(txn, prompt, **kw)
-    return task
+class agent_task:
+    """A runner task backed by an LLM agent. Supports resume after a rebase."""
+
+    def __init__(self, prompt: str, **kw):
+        self.prompt, self.kw = prompt, kw
+
+    def __call__(self, txn: Txn) -> AgentRun:
+        return run_agent(txn, self.prompt, **self.kw)
+
+    def resume(self, txn: Txn, info: AgentRun, delta: str) -> AgentRun:
+        return run_agent(txn, self.prompt, resume=info, delta=delta, **self.kw)

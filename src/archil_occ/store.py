@@ -12,6 +12,7 @@ import hashlib
 import io
 import json
 import os
+import shlex
 import tarfile
 import threading
 import time
@@ -76,7 +77,8 @@ def _b64(s: str) -> str:
 
 class Store:
     def __init__(self, disk_id: str, tools_disk_id: str, *, region: str | None = None,
-                 ignore: list[str] | None = None, prefix: str | None = None, trace: bool = True):
+                 ignore: list[str] | None = None, prefix: str | None = None, trace: bool = True,
+                 check_reads: bool = True):
         self.region = region or os.environ.get("ARCHIL_REGION") or "aws-us-east-1"
         archil.configure(region=self.region)
         self.disk_id = disk_id
@@ -85,10 +87,12 @@ class Store:
         self.ignore = DEFAULT_IGNORE + list(ignore or [])
         self.prefix = prefix or "occ" + uuid.uuid4().hex[:6]
         self.trace = trace
+        self.check_reads = check_reads  # False = write-set-only merge (baseline)
         self.version = -1
         self.log: list[tuple[int, list[Change]]] = []
         self.stats = Stats()
         self._commit_lock = threading.Lock()
+        self.resume_lock = threading.Lock()  # one rebase-and-resume at a time (see runner)
         self._http = httpx.Client(base_url=resolve_base_url(self.region), timeout=60,
                                   headers={"Authorization": f"Bearer {os.environ['ARCHIL_API_KEY']}"})
 
@@ -193,7 +197,7 @@ class Store:
         writes = txn.seal()
         with self._commit_lock:
             since = [(v, ws) for v, ws in self.log if v > txn.base_version]
-            conflicts = validate(txn.reads, writes, since, self.ignore)
+            conflicts = validate(txn.reads if self.check_reads else ReadSet(), writes, since, self.ignore)
             if conflicts:
                 txn.state = "aborted"
                 return CommitResult(False, None, conflicts, writes, len(txn.reads))
@@ -204,7 +208,8 @@ class Store:
             txn.state = "committed"
             return CommitResult(True, new_version, [], writes, len(txn.reads))
 
-    def _apply(self, txn: "Txn", writes: list[Change], new_version: int) -> None:
+    @staticmethod
+    def _manifest_chunks(writes: list[Change]) -> list[list[dict]]:
         manifest: list[dict] = []
         for c in writes:
             if c.change == "renamed" and c.from_path:
@@ -224,15 +229,54 @@ class Store:
             cur.append(e)
             size += n
         chunks.append(cur)
-        src = {"src": archil.ExecMountSpec(disk=txn.fs_id, read_only=True)}
+        return chunks
+
+    def _replay(self, src_fs: str, dst_fs: str, writes: list[Change], then: str, what: str) -> str:
+        """Copy a write set from one branch mount onto another, then run `then` in the last exec."""
+        src = {"src": archil.ExecMountSpec(disk=src_fs, read_only=True)}
+        chunks = self._manifest_chunks(writes)
+        out = ""
         for i, chunk in enumerate(chunks):
             cmd = (f"set -e; echo {_b64(json.dumps(chunk))} | base64 -d > /tmp/manifest.json; "
-                   f"python3 {TOOLS}/occ_vm.py apply /tmp/manifest.json /mnt/archil/src {W}")
+                   f"python3 {TOOLS}/occ_vm.py apply /tmp/manifest.json /mnt/archil/src {W} >/dev/null")
             if i == len(chunks) - 1:
-                cmd += f"; archil checkpoints create {W} {self.checkpoint_name(new_version)}"
-            r = self._exec(self.disk_id, cmd, extra=src, tools=True)
+                cmd += f"\n{then}"
+            r = self._exec(dst_fs, cmd, extra=src, tools=True)
             if r.exit_code != 0:
-                raise OccError(f"HEAD MAY BE DIRTY: apply for v{new_version} failed: {r.stdout}\n{r.stderr}")
+                raise OccError(f"{what} failed: {r.stdout}\n{r.stderr}")
+            out = r.stdout
+        return out
+
+    def _apply(self, txn: "Txn", writes: list[Change], new_version: int) -> None:
+        self._replay(txn.fs_id, self.disk_id, writes,
+                     f"archil checkpoints create {W} {self.checkpoint_name(new_version)}",
+                     f"HEAD MAY BE DIRTY: apply for v{new_version}")
+
+    def rebase(self, txn: "Txn", conflicts: list[Conflict]) -> tuple["Txn", str]:
+        """Move an aborted transaction onto the current head instead of discarding it.
+
+        Forks a new branch from the head, replays the old write set onto it, and
+        returns the new transaction plus a unified diff of what the committed
+        transactions changed in the paths this one had observed. Only valid when
+        there is no write-write conflict, so the replay cannot clobber anything.
+
+        The old read set carries over: paths that did not change between the two
+        bases are still valid observations, and the caller is expected to show
+        the returned diff to whoever produced the writes, which re-reads the rest.
+        """
+        if any(c.reason == "write-write" for c in conflicts):
+            raise OccError("cannot rebase over a write-write conflict")
+        new = self.begin()
+        paths = sorted({c.other_path for c in conflicts})
+        diffs = []
+        for p in paths:
+            q = shlex.quote(p)
+            diffs.append(f"diff -ruN --exclude=__pycache__ /mnt/archil/src/{q} {W}/{q} 2>&1 "
+                         f"| sed -e 's#/mnt/archil/src/#a/#' -e 's#{W}/#b/#' | head -c 4000; echo")
+        delta = self._replay(txn.fs_id, new.fs_id, txn.seal(), "set +e\n" + "\n".join(diffs), "rebase")
+        new.reads = txn.reads
+        new.rebased_from = txn.base_version
+        return new, delta[:24_000]
 
     def read_head(self, command: str) -> ExecOutput:
         """Run an untraced, read-only command against the live root (for inspection)."""
@@ -248,6 +292,7 @@ class Txn:
         self.reads = ReadSet()
         self.state = "open"
         self.trace_ok = True
+        self.rebased_from: int | None = None
         self._writes: list[Change] | None = None
 
     def exec(self, command: str) -> ExecOutput:

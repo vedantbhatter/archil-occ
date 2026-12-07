@@ -114,7 +114,8 @@ def validate(reads: ReadSet, writes: list[Change],
                 membership = ch in ("added", "removed")
                 dir_touch = kind == "directory" and ch == "modified"
                 for p in reads.read:
-                    if keep(p) and (p == q or (ch == "removed" and _is_ancestor(q, p))):
+                    # a directory opened for reading (grep -r, fdopendir) is covered by its listdir entry
+                    if keep(p) and not dir_touch and (p == q or (ch == "removed" and _is_ancestor(q, p))):
                         hit("stale-read", p, q, ch, ver)
                 for p in reads.stat:
                     if keep(p) and not dir_touch and (p == q or (ch == "removed" and _is_ancestor(q, p))):

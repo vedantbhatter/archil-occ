@@ -62,3 +62,7 @@ def test_only_commits_passed_are_checked_and_ignore_patterns():
                     ignore=["node_modules", "build", "__pycache__"])
     assert conf == []
     assert ignored("a/b/__pycache__/x.pyc", ["__pycache__"]) and not ignored("src/a.py", ["build"])
+
+def test_directory_opened_for_read_ignores_child_churn():
+    rs = ReadSet(read={"shop"})
+    assert validate(rs, [], [(1, [C("shop", "modified", "directory")])]) == []

@@ -27,6 +27,9 @@ TASKS = {
 ap = argparse.ArgumentParser()
 ap.add_argument("--model", default="anthropic/claude-sonnet-5.5")
 ap.add_argument("--serial", action="store_true", help="baseline: one task at a time on the head")
+ap.add_argument("--mode", default="resume", choices=["resume", "rerun", "write-only"],
+                help="resume: rebase and resume on read conflicts; rerun: strict abort and re-run; "
+                     "write-only: ignore read sets (file-copy merge baseline)")
 ap.add_argument("--only", nargs="*", help="run a subset of task names")
 args = ap.parse_args()
 
@@ -34,26 +37,32 @@ tasks = {n: agent_task(p, model=args.model) for n, p in TASKS.items() if not arg
 seed = pathlib.Path(__file__).parent / "shop_seed"
 
 t0 = time.time()
-store = Store.create(f"occ-agents-{int(t0)}", ignore=["__pycache__", "*.pyc"])
+store = Store.create(f"occ-agents-{int(t0)}", ignore=["__pycache__", "*.pyc"],
+                     check_reads=args.mode != "write-only")
 store.init(seed_dir=str(seed))
-print(f"disk {store.disk_id}  model {args.model}  setup {time.time() - t0:.1f}s")
+print(f"disk {store.disk_id}  mode {args.mode}  model {args.model}  setup {time.time() - t0:.1f}s")
 
 t1 = time.time()
 if args.serial:
     outcomes = [run_task(store, n, t) for n, t in tasks.items()]
 else:
-    outcomes = run_parallel(store, tasks)
+    outcomes = run_parallel(store, tasks, on_conflict="rerun" if args.mode == "rerun" else "resume")
 wall = time.time() - t1
 
 cost = tokens = 0
 for o in outcomes:
+    g = o.attempts[-1].info  # a resumed AgentRun accumulates across attempts
+    seen = set()
+    for a in o.attempts:
+        if id(a.info) not in seen:
+            seen.add(id(a.info))
+            cost += a.info.cost_usd
+            tokens += a.info.prompt_tokens + a.info.completion_tokens
     for i, a in enumerate(o.attempts):
         r, g = a.result, a.info
-        cost += g.cost_usd
-        tokens += g.prompt_tokens + g.completion_tokens
         status = f"COMMIT v{r.version}" if r.committed else "ABORT"
         writes = [f"{w.change[0].upper()} {w.path}" for w in r.writes if "__pycache__" not in w.path]
-        print(f"{o.name:9s} try {i + 1} base v{a.base_version} {status:10s} {a.seconds:5.1f}s "
+        print(f"{o.name:9s} try {i + 1} {a.kind:6s} base v{a.base_version} {status:10s} {a.seconds:5.1f}s "
               f"steps={g.steps} cmds={g.tool_calls} reads={r.n_reads} trace_ok={a.trace_ok} done={g.finished}\n"
               f"{'':12s}writes={writes}")
         for c in r.conflicts[:6]:
