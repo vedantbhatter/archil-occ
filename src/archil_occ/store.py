@@ -1,0 +1,303 @@
+"""Optimistic transactions over an Archil disk.
+
+Head state = the latest `<prefix>-v<N>` checkpoint on the root disk.
+A transaction is a copy-on-write branch forked from that checkpoint. Its read
+set comes from strace inside each exec; its write set comes from Archil's
+checkpoint diff. Commits are validated and applied one at a time.
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+import threading
+import time
+import uuid
+from dataclasses import dataclass, field
+from importlib import resources
+
+import archil
+import httpx
+from archil._regions import resolve_base_url
+
+from .validate import Change, Conflict, ReadSet, validate
+
+W = "/mnt/archil/w"
+TOOLS = "/mnt/archil/tools"
+TOOLS_DISK_NAME = "occ-tools"
+TOOLS_VERSION = "3"
+DEFAULT_IGNORE = [".archil"]
+MAX_CMD = 90_000  # Archil caps exec command input at 100 KiB
+
+
+class OccError(RuntimeError):
+    pass
+
+
+@dataclass
+class Stats:
+    exec_calls: int = 0
+    api_calls: int = 0
+    exec_ms: int = 0
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+
+    def add_exec(self, ms: int) -> None:
+        with self._lock:
+            self.exec_calls += 1
+            self.exec_ms += ms
+
+    def add_api(self) -> None:
+        with self._lock:
+            self.api_calls += 1
+
+
+@dataclass
+class ExecOutput:
+    exit_code: int
+    stdout: str
+    stderr: str
+
+
+@dataclass
+class CommitResult:
+    committed: bool
+    version: int | None
+    conflicts: list[Conflict]
+    writes: list[Change]
+    n_reads: int
+
+
+def _b64(s: str) -> str:
+    return base64.b64encode(s.encode()).decode()
+
+
+class Store:
+    def __init__(self, disk_id: str, tools_disk_id: str, *, region: str | None = None,
+                 ignore: list[str] | None = None, prefix: str | None = None, trace: bool = True):
+        self.region = region or os.environ.get("ARCHIL_REGION") or "aws-us-east-1"
+        archil.configure(region=self.region)
+        self.disk_id = disk_id
+        self.tools_disk_id = tools_disk_id
+        self.disk = archil.get_disk(disk_id)
+        self.ignore = DEFAULT_IGNORE + list(ignore or [])
+        self.prefix = prefix or "occ" + uuid.uuid4().hex[:6]
+        self.trace = trace
+        self.version = -1
+        self.log: list[tuple[int, list[Change]]] = []
+        self.stats = Stats()
+        self._commit_lock = threading.Lock()
+        self._http = httpx.Client(base_url=resolve_base_url(self.region), timeout=60,
+                                  headers={"Authorization": f"Bearer {os.environ['ARCHIL_API_KEY']}"})
+
+    # ---- setup -------------------------------------------------------------
+
+    @classmethod
+    def create(cls, name: str, **kw) -> "Store":
+        """Create a fresh disk and start versioning it."""
+        region = kw.get("region") or os.environ.get("ARCHIL_REGION") or "aws-us-east-1"
+        archil.configure(region=region)
+        disk = archil.create_disk(name=name).disk
+        store = cls(disk.id, ensure_tools_disk(), **kw)
+        return store
+
+    def checkpoint_name(self, version: int) -> str:
+        return f"{self.prefix}-v{version}"
+
+    @property
+    def head(self) -> str:
+        return self.checkpoint_name(self.version)
+
+    def init(self, seed_command: str | None = None) -> None:
+        """Optionally run a seed command on the root, then take the v0 checkpoint."""
+        cmd = f"cd {W} && archil checkpoints create {W} {self.checkpoint_name(0)}"
+        if seed_command:
+            cmd = f"cd {W} && ( {seed_command}\n) && archil checkpoints create {W} {self.checkpoint_name(0)}"
+        r = self._exec(self.disk_id, cmd)
+        if r.exit_code != 0:
+            raise OccError(f"init failed: {r.stdout}\n{r.stderr}")
+        self.version = 0
+
+    # ---- low-level ---------------------------------------------------------
+
+    def _exec(self, disk_id: str, command: str, *, extra: dict | None = None, tools: bool = False):
+        if len(command.encode()) > 100 * 1024:
+            raise OccError("command exceeds Archil's 100 KiB exec input limit")
+        disks = {"w": archil.ExecMountSpec(disk=disk_id, queue_ms=10_000)}
+        if tools:
+            disks["tools"] = archil.ExecMountSpec(disk=self.tools_disk_id, read_only=True)
+        disks.update(extra or {})
+        r = archil.exec(disks=disks, command=command)
+        self.stats.add_exec(r.timing.total_ms)
+        return r
+
+    def _api(self, path: str, params: dict | None = None, *, retries: int = 30) -> dict:
+        for attempt in range(retries):
+            self.stats.add_api()
+            resp = self._http.get(path, params=params)
+            if resp.status_code == 503:  # checkpoint_not_flushed
+                time.sleep(min(0.25 * (attempt + 1), 2.0))
+                continue
+            if resp.status_code >= 400:
+                raise OccError(f"GET {path} -> {resp.status_code} {resp.text[:300]}")
+            return resp.json()["data"]
+        raise OccError(f"GET {path} still not ready after {retries} tries")
+
+    def diff(self, branch: str, frm: str, to: str) -> list[Change]:
+        out, token = [], None
+        while True:
+            params = {"branch": branch, "max-keys": 1000}
+            if token:
+                params["continuation-token"] = token
+            data = self._api(f"/api/disks/{self.disk_id}/checkpoints/{frm}/diff/{to}", params)
+            out += [Change.from_diff(e) for e in data.get("entries", [])]
+            token = data.get("next")
+            if not token:
+                return out
+
+    # ---- transactions ------------------------------------------------------
+
+    def begin(self) -> "Txn":
+        base = self.version
+        if base < 0:
+            raise OccError("call init() first")
+        name = f"{self.prefix}-t{base}-{uuid.uuid4().hex[:8]}"
+        last = None
+        for attempt in range(20):
+            try:
+                self.stats.add_api()
+                b = self.disk.create_branch(name, self.checkpoint_name(base))
+                break
+            except archil.ArchilApiError as e:  # 409 until the checkpoint is committed
+                last = e
+                if getattr(e, "status", None) != 409:
+                    raise
+                time.sleep(0.2 * (attempt + 1))
+        else:
+            raise OccError(f"could not branch from {self.checkpoint_name(base)}: {last}")
+        txn = Txn(self, name, b.filesystem_id, base)
+        r = self._exec(txn.fs_id, f"archil checkpoints create {W} start")
+        if r.exit_code != 0:
+            raise OccError(f"start checkpoint failed: {r.stdout} {r.stderr}")
+        return txn
+
+    def commit(self, txn: "Txn") -> CommitResult:
+        """Validate against everything committed since the txn's base; apply if clean."""
+        writes = txn.seal()
+        with self._commit_lock:
+            since = [(v, ws) for v, ws in self.log if v > txn.base_version]
+            conflicts = validate(txn.reads, writes, since, self.ignore)
+            if conflicts:
+                txn.state = "aborted"
+                return CommitResult(False, None, conflicts, writes, len(txn.reads))
+            new_version = self.version + 1
+            self._apply(txn, writes, new_version)
+            self.version = new_version
+            self.log.append((new_version, writes))
+            txn.state = "committed"
+            return CommitResult(True, new_version, [], writes, len(txn.reads))
+
+    def _apply(self, txn: "Txn", writes: list[Change], new_version: int) -> None:
+        manifest: list[dict] = []
+        for c in writes:
+            if c.change == "renamed" and c.from_path:
+                manifest.append({"op": "remove", "path": c.from_path})
+            if c.change == "removed":
+                manifest.append({"op": "remove", "path": c.path})
+            elif c.kind == "directory":
+                manifest.append({"op": "mkdir", "path": c.path, "mode": c.mode})
+            else:
+                manifest.append({"op": "put", "path": c.path})
+        chunks, cur, size = [], [], 0
+        for e in manifest:
+            n = len(json.dumps(e)) * 4 // 3 + 8
+            if cur and size + n > MAX_CMD:
+                chunks.append(cur)
+                cur, size = [], 0
+            cur.append(e)
+            size += n
+        chunks.append(cur)
+        src = {"src": archil.ExecMountSpec(disk=txn.fs_id, read_only=True)}
+        for i, chunk in enumerate(chunks):
+            cmd = (f"set -e; echo {_b64(json.dumps(chunk))} | base64 -d > /tmp/manifest.json; "
+                   f"python3 {TOOLS}/occ_vm.py apply /tmp/manifest.json /mnt/archil/src {W}")
+            if i == len(chunks) - 1:
+                cmd += f"; archil checkpoints create {W} {self.checkpoint_name(new_version)}"
+            r = self._exec(self.disk_id, cmd, extra=src, tools=True)
+            if r.exit_code != 0:
+                raise OccError(f"HEAD MAY BE DIRTY: apply for v{new_version} failed: {r.stdout}\n{r.stderr}")
+
+    def read_head(self, command: str) -> ExecOutput:
+        """Run an untraced, read-only command against the live root (for inspection)."""
+        r = archil.exec(disks={"w": archil.ExecMountSpec(disk=self.disk_id, read_only=True)},
+                        command=f"cd {W} && {command}")
+        self.stats.add_exec(r.timing.total_ms)
+        return ExecOutput(r.exit_code, r.stdout, r.stderr)
+
+
+class Txn:
+    def __init__(self, store: Store, branch: str, fs_id: str, base_version: int):
+        self.store, self.branch, self.fs_id, self.base_version = store, branch, fs_id, base_version
+        self.reads = ReadSet()
+        self.state = "open"
+        self.trace_ok = True
+        self._writes: list[Change] | None = None
+
+    def exec(self, command: str) -> ExecOutput:
+        """Run a shell command on this transaction's branch, recording what it reads."""
+        if self.state != "open":
+            raise OccError(f"transaction is {self.state}")
+        s = self.store
+        if not s.trace:
+            r = s._exec(self.fs_id, f"cd {W}\n{command}")
+            return ExecOutput(r.exit_code, r.stdout, r.stderr)
+        wrapped = (
+            f"mkdir -p /tmp/occ && cd {W} && echo {_b64(command)} | base64 -d > /tmp/occ/cmd.sh\n"
+            f"E=$(python3 {TOOLS}/occ_vm.py trace-expr)\n"
+            f"LD_LIBRARY_PATH={TOOLS}/lib {TOOLS}/bin/strace -E LD_LIBRARY_PATH -f -y -qq "
+            f"-o /tmp/occ/trace.log -e trace=$E bash /tmp/occ/cmd.sh >/tmp/occ/out 2>/tmp/occ/err\n"
+            f"echo $? > /tmp/occ/rc\n"
+            f"python3 {TOOLS}/occ_vm.py report /tmp/occ {W}")
+        r = s._exec(self.fs_id, wrapped, tools=True)
+        try:
+            rep = json.loads(r.stdout)
+        except json.JSONDecodeError:
+            raise OccError(f"tracer produced no report (exit {r.exit_code}): {r.stdout[-500:]} {r.stderr[-500:]}")
+        self.trace_ok = self.trace_ok and rep["trace_ok"]
+        self.reads.merge(rep["reads"])
+        return ExecOutput(rep["exit_code"], rep["stdout"], rep["stderr"])
+
+    def seal(self) -> list[Change]:
+        """Checkpoint the branch and fetch its write set. Idempotent."""
+        if self._writes is None:
+            r = self.store._exec(self.fs_id, f"archil checkpoints create {W} end")
+            if r.exit_code != 0:
+                raise OccError(f"end checkpoint failed: {r.stdout} {r.stderr}")
+            self._writes = self.store.diff(self.branch, "start", "end")
+            self.state = "sealed"
+        return self._writes
+
+
+def ensure_tools_disk(region: str | None = None, force: bool = False) -> str:
+    """Find or build the shared read-only disk holding strace and the in-VM helper."""
+    archil.configure(region=region or os.environ.get("ARCHIL_REGION") or "aws-us-east-1")
+    disk = next((d for d in archil.list_disks() if d.name == TOOLS_DISK_NAME), None)
+    if disk is None:
+        disk = archil.create_disk(name=TOOLS_DISK_NAME).disk
+    helper = resources.files("archil_occ").joinpath("vm/occ_vm.py").read_text()
+    stamp = TOOLS_VERSION + "-" + hashlib.sha256(helper.encode()).hexdigest()[:12]
+    cmd = f"""set -e
+cd /mnt/archil/t
+if [ "$(cat VERSION 2>/dev/null)" = "{stamp}" ] && [ -z "{'1' if force else ''}" ]; then echo up-to-date; exit 0; fi
+(apt-get update -qq && apt-get install -y -qq strace) >/dev/null 2>&1
+mkdir -p bin lib
+cp /usr/bin/strace bin/strace.new && mv -f bin/strace.new bin/strace && chmod 755 bin/strace
+for l in $(ldd /usr/bin/strace | awk '/unwind/{{print $3}}'); do cp -L $l lib/; done
+echo {_b64(helper)} | base64 -d > occ_vm.py
+echo {stamp} > VERSION
+LD_LIBRARY_PATH=$PWD/lib bin/strace -V | head -1
+"""
+    r = archil.exec(disks={"t": archil.ExecMountSpec(disk=disk.id, queue_ms=10_000)}, command=cmd)
+    if r.exit_code != 0:
+        raise OccError(f"tools disk setup failed: {r.stdout}\n{r.stderr}")
+    return disk.id
