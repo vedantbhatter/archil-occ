@@ -129,6 +129,7 @@ class Store:
         self.heads: dict[int, Head] = {}
         self.log: list[tuple[int, list[Change]]] = []
         self.stats = Stats()
+        self.on_attempt = None  # optional callback(task_name, Attempt) for live progress
         self.fault: str | None = None  # test hook: raise SimulatedCrash at this point of a commit
         # In-process only: saves wasted work when threads commit together. Correctness across
         # processes comes from the branch-name compare-and-swap, not from this lock.

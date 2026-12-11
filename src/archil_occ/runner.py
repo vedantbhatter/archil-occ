@@ -66,6 +66,8 @@ def run_task(store: Store, name: str, task: Task, max_retries: int = 3,
             info, kind = task(txn), "run"
             res = store.commit(txn)
         out.attempts.append(Attempt(txn.base_version, res, time.time() - t0, info, txn.trace_ok, kind))
+        if getattr(store, "on_attempt", None):
+            store.on_attempt(name, out.attempts[-1])
         conflicts = res.conflicts
         if res.committed:
             break

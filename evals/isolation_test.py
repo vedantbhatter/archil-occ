@@ -186,7 +186,10 @@ if __name__ == "__main__":
     for mode in args.modes:
         r = run_mode(mode, args.rounds, args.seed)
         results.append(r)
-        print(json.dumps({k: v for k, v in r.items() if k != "differing_paths"}), flush=True)
+        print(f"{mode:10s} {r['committed']}/{r['transactions']} committed, {r['aborts']} retries, "
+              f"write-skew pairs violated {r['write_skew_pairs_violated']}/{r['rounds']}, "
+              f"paths differing from serial replay {r['paths_differing_from_serial_replay']}  "
+              f"-> {'SERIALIZABLE' if r['serializable'] else 'NOT SERIALIZABLE'}", flush=True)
         if r["differing_paths"]:
-            print("  differing:", ", ".join(r["differing_paths"][:16]), flush=True)
+            print("           differing:", ", ".join(r["differing_paths"][:12]), flush=True)
     json.dump(results, open(f"evals/results/isolation_seed{args.seed}.json", "w"), indent=1)

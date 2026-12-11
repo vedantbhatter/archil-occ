@@ -41,18 +41,41 @@ export ARCHIL_API_KEY=...        # never commit this
 uv sync && uv run python examples/demo.py
 ```
 
-That runs five scripted tasks in parallel on a fresh disk (about 30 exec calls,
+That runs five scripted tasks in parallel on a fresh disk (about 25 exec calls,
 15 seconds): three disjoint edits merge, one task is caught reading a file
 another task changed, and one is caught listing a directory another task added a
 file to. Both are re-run and commit.
 
-With LLM agents (also needs `OPENROUTER_API_KEY`):
+The main demo uses LLM agents and also needs `OPENROUTER_API_KEY`. It runs the
+same seven agents twice, merged by file copy and then as optimistic
+transactions, and costs about two cents:
 
 ```bash
-uv run python examples/agents.py --mode resume
+uv run python examples/showdown.py
+```
+
+```
+== Run 1: file-copy merge (write sets only) ==
+  + 12.7s  roman     COMMIT v6  (base v0)  pkgs/roman/roman.py, test_roman.py
+  + 15.5s  index     COMMIT v7  (base v0)  docs/INDEX.md
+  FAIL index: docs/INDEX.md, as committed at v7, is missing roman.from_roman
+  RESULT: INCONSISTENT (no serial order of these agents produces this tree)
+
+== Run 2: optimistic transactions (read sets + write sets, rebase and resume) ==
+  + 12.6s  roman     COMMIT v6  (base v0)  pkgs/roman/roman.py, test_roman.py
+  + 12.7s  index     CONFLICT   stale-read: read pkgs/duration/test_duration.py, changed by v1 (+11 more)
+                     -> rebase onto the new head, show the agent the diff, resume
+  + 23.3s  index     COMMIT v7  (resumed on v6)  docs/INDEX.md
+  RESULT: CONSISTENT
+```
+
+(Excerpt of one real run.) The rest:
+
+```bash
+uv run python examples/agents.py --mode resume     # the high-conflict scenario
 uv run python evals/run_eval.py --scenario mono --models anthropic/claude-haiku-5.5 --trials 1
 uv run python evals/report.py evals/results/mono-sonnet-5.5.jsonl
-uv run pytest -q                 # offline tests for the validator, tracer and runner
+uv run pytest -q                                   # offline tests: validator, tracer, runner
 ```
 
 The two correctness tests need only the Archil key and no LLM:
@@ -88,6 +111,9 @@ head's checkpoint. `txn.exec(cmd)` runs a command on the branch under strace.
 `store.commit(txn)` checkpoints the branch, fetches its write set from the diff
 API, validates, and publishes.
 
+The agent never reports what it read. Its only tool is bash, and every bash call
+goes through `txn.exec`, so the read set is recorded underneath it.
+
 ### Commit is a compare-and-swap on a branch name
 
 Archil has no merge, no reset and no way to repoint a disk, so an earlier version
@@ -118,9 +144,6 @@ Consequences:
   listing head branches and diffing each one's `start..end`.
 - **No coordinator.** Several orchestrator processes can commit to one disk.
   The in-process lock only saves wasted work; it is not what makes commits safe.
-
-The agent never reports what it read. Its only tool is bash, and every bash call
-goes through `txn.exec`, so the read set is recorded underneath it.
 
 ### What counts as a read
 
@@ -368,5 +391,6 @@ src/archil_occ/vm/occ_vm.py  runs in the microVM: strace reducer, write-set repl
 src/archil_occ/agent.py      LLM agent loop with a single traced bash tool
 src/archil_occ/runner.py     parallel tasks, retry, rebase-and-resume
 evals/                       agent scenarios and harness, isolation test, crash test, results
-examples/                    scripted demo, LLM agent demo, seed repos
+examples/                    scripted demo, LLM agent demos, seed repos
+docs/archil-notes.md         the Archil behaviour this relies on, as measured
 ```
