@@ -1,0 +1,79 @@
+[
+ {
+  "point": "before_scratch",
+  "path": "merge",
+  "crashed": true,
+  "head_version_after_restart": 1,
+  "head_after_restart": "a:2 b:1 c:1",
+  "expected": "a:2 b:1 c:1",
+  "atomic": true,
+  "next_commit_ok": true,
+  "pass": true
+ },
+ {
+  "point": "after_scratch",
+  "path": "merge",
+  "crashed": true,
+  "head_version_after_restart": 1,
+  "head_after_restart": "a:2 b:1 c:1",
+  "expected": "a:2 b:1 c:1",
+  "atomic": true,
+  "next_commit_ok": true,
+  "pass": true
+ },
+ {
+  "point": "mid_replay",
+  "path": "merge",
+  "crashed": true,
+  "head_version_after_restart": 1,
+  "head_after_restart": "a:2 b:1 c:1",
+  "expected": "a:2 b:1 c:1",
+  "atomic": true,
+  "next_commit_ok": true,
+  "pass": true
+ },
+ {
+  "point": "after_replay",
+  "path": "merge",
+  "crashed": true,
+  "head_version_after_restart": 1,
+  "head_after_restart": "a:2 b:1 c:1",
+  "expected": "a:2 b:1 c:1",
+  "atomic": true,
+  "next_commit_ok": true,
+  "pass": true
+ },
+ {
+  "point": "after_cas",
+  "path": "merge",
+  "crashed": true,
+  "head_version_after_restart": 2,
+  "head_after_restart": "a:2 b:2 c:2 d:new",
+  "expected": "a:2 b:2 c:2 d:new",
+  "atomic": true,
+  "next_commit_ok": true,
+  "pass": true
+ },
+ {
+  "point": "after_replay",
+  "path": "zero-copy",
+  "crashed": true,
+  "head_version_after_restart": 1,
+  "head_after_restart": "a:2 b:1 c:1",
+  "expected": "a:2 b:1 c:1",
+  "atomic": true,
+  "next_commit_ok": true,
+  "pass": true
+ },
+ {
+  "point": "after_cas",
+  "path": "zero-copy",
+  "crashed": true,
+  "head_version_after_restart": 2,
+  "head_after_restart": "a:2 b:2 c:2 d:new",
+  "expected": "a:2 b:2 c:2 d:new",
+  "atomic": true,
+  "next_commit_ok": true,
+  "pass": true
+ }
+]

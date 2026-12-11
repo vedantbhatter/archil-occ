@@ -33,7 +33,7 @@ TASKS = {
 t0 = time.time()
 store = Store.create(f"occ-demo-{int(t0)}")
 store.init(SEED)
-print(f"disk {store.disk_id}  head {store.head}  setup {time.time() - t0:.1f}s")
+print(f"disk {store.disk_id}  prefix {store.prefix}  setup {time.time() - t0:.1f}s")
 
 t1 = time.time()
 outcomes = run_parallel(store, TASKS)
@@ -48,5 +48,6 @@ for o in outcomes:
         for c in r.conflicts:
             print(f"{'':14s}-> {c}")
 
-print(f"\nwall {wall:.1f}s  exec calls {store.stats.exec_calls}  api calls {store.stats.api_calls}")
+print(f"\nwall {wall:.1f}s  exec calls {store.stats.exec_calls}  api calls {store.stats.api_calls}  "
+      f"zero-copy commits {store.stats.fast_commits}  merge commits {store.stats.merge_commits}")
 print(store.read_head("grep -H . config.json report.txt MANIFEST.txt src/*.py").stdout)

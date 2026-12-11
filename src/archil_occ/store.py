@@ -1,9 +1,14 @@
 """Optimistic transactions over an Archil disk.
 
-Head state = the latest `<prefix>-v<N>` checkpoint on the root disk.
-A transaction is a copy-on-write branch forked from that checkpoint. Its read
+The head is not the root disk's live state. Version N is a (branch, checkpoint)
+pair, and it becomes the head when a branch named `<prefix>-head-<N>` is created
+from that checkpoint. Archil rejects a duplicate branch name, so creating that
+branch is a compare-and-swap: it is the whole commit, it is atomic, and the list
+of head branches is a durable commit log that any process can read back.
+
+A transaction is a copy-on-write branch forked from a head checkpoint. Its read
 set comes from strace inside each exec; its write set comes from Archil's
-checkpoint diff. Commits are validated and applied one at a time.
+checkpoint diff between its `start` and `end` checkpoints.
 """
 from __future__ import annotations
 
@@ -42,11 +47,21 @@ class RebaseImpossible(OccError):
     """The transaction now has a write-write conflict with the head; its work must be redone."""
 
 
+class NameTaken(OccError):
+    """A branch with this name already exists (someone else won the compare-and-swap)."""
+
+
+class SimulatedCrash(BaseException):
+    """Raised by the fault-injection hook; a BaseException so nothing swallows it."""
+
+
 @dataclass
 class Stats:
     exec_calls: int = 0
     api_calls: int = 0
     exec_ms: int = 0
+    fast_commits: int = 0   # zero-copy: the txn's own checkpoint became the head
+    merge_commits: int = 0  # write set replayed onto a scratch branch of the head
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     def add_exec(self, ms: int) -> None:
@@ -57,6 +72,13 @@ class Stats:
     def add_api(self) -> None:
         with self._lock:
             self.api_calls += 1
+
+    def add_commit(self, fast: bool) -> None:
+        with self._lock:
+            if fast:
+                self.fast_commits += 1
+            else:
+                self.merge_commits += 1
 
 
 @dataclass
@@ -79,7 +101,18 @@ def _b64(s: str) -> str:
     return base64.b64encode(s.encode()).decode()
 
 
+@dataclass(frozen=True)
+class Head:
+    """Committed version N: the tree at `checkpoint` on `branch` (None = the root disk)."""
+    version: int
+    branch: str | None
+    fs_id: str
+    checkpoint: str
+
+
 class Store:
+    FAULT_POINTS = ("before_scratch", "after_scratch", "mid_replay", "after_replay", "after_cas")
+
     def __init__(self, disk_id: str, tools_disk_id: str, *, region: str | None = None,
                  ignore: list[str] | None = None, prefix: str | None = None, trace: bool = True,
                  check_reads: bool = True):
@@ -93,8 +126,12 @@ class Store:
         self.trace = trace
         self.check_reads = check_reads  # False = write-set-only merge (baseline)
         self.version = -1
+        self.heads: dict[int, Head] = {}
         self.log: list[tuple[int, list[Change]]] = []
         self.stats = Stats()
+        self.fault: str | None = None  # test hook: raise SimulatedCrash at this point of a commit
+        # In-process only: saves wasted work when threads commit together. Correctness across
+        # processes comes from the branch-name compare-and-swap, not from this lock.
         self._commit_lock = threading.Lock()
         self.resume_lock = threading.Lock()  # one rebase-and-resume at a time (see runner)
         self._http = httpx.Client(base_url=resolve_base_url(self.region), timeout=60,
@@ -111,26 +148,47 @@ class Store:
         disk = archil.create_disk(name=name).disk
         return cls(disk.id, tools, **kw)
 
-    def checkpoint_name(self, version: int) -> str:
-        return f"{self.prefix}-v{version}"
+    @classmethod
+    def open(cls, disk_id: str, prefix: str, **kw) -> "Store":
+        """Attach to a disk another process (or an earlier run) is versioning under `prefix`.
+        The commit log is rebuilt from the head branches stored in Archil."""
+        region = kw.get("region") or os.environ.get("ARCHIL_REGION") or "aws-us-east-1"
+        store = cls(disk_id, ensure_tools_disk(region), prefix=prefix, **kw)
+        store.heads[0] = Head(0, None, disk_id, store._seed)
+        store.version = 0
+        try:
+            store.disk.get_branch(store._head_name(0))
+        except archil.ArchilApiError as e:
+            raise OccError(f"no store with prefix {prefix!r} on {disk_id}: {e}") from e
+        store.sync()
+        return store
 
     @property
-    def head(self) -> str:
-        return self.checkpoint_name(self.version)
+    def _seed(self) -> str:
+        return f"{self.prefix}-seed"
+
+    def _head_name(self, version: int) -> str:
+        return f"{self.prefix}-head-{version}"
+
+    @property
+    def head(self) -> Head:
+        return self.heads[self.version]
 
     def init(self, seed_command: str | None = None, seed_dir: str | None = None) -> None:
-        """Optionally seed the root (a shell command or a local directory), then take the v0 checkpoint."""
-        cmd = f"cd {W} && archil checkpoints create {W} {self.checkpoint_name(0)}"
+        """Optionally seed the root (a shell command or a local directory), then publish version 0."""
+        cmd = f"cd {W} && archil checkpoints create {W} {self._seed}"
         if seed_dir:
             buf = io.BytesIO()
             with tarfile.open(fileobj=buf, mode="w:gz") as tar:
                 tar.add(seed_dir, arcname=".", filter=lambda ti: None if "__pycache__" in ti.name else ti)
             seed_command = f"echo {base64.b64encode(buf.getvalue()).decode()} | base64 -d | tar xz --no-same-owner"
         if seed_command:
-            cmd = f"cd {W} && ( {seed_command}\n) && archil checkpoints create {W} {self.checkpoint_name(0)}"
+            cmd = f"cd {W} && ( {seed_command}\n) && archil checkpoints create {W} {self._seed}"
         r = self._exec(self.disk_id, cmd)
         if r.exit_code != 0:
             raise OccError(f"init failed: {r.stdout}\n{r.stderr}")
+        self._create_branch(self._head_name(0), self._seed, None)
+        self.heads[0] = Head(0, None, self.disk_id, self._seed)
         self.version = 0
 
     # ---- low-level ---------------------------------------------------------
@@ -170,26 +228,54 @@ class Store:
             if not token:
                 return out
 
+    def _create_branch(self, name: str, checkpoint: str, from_branch: str | None):
+        """Create a branch. Raises NameTaken if the name exists; waits out a checkpoint that
+        is not committed yet."""
+        last = None
+        for attempt in range(25):
+            try:
+                self.stats.add_api()
+                return self.disk.create_branch(name, checkpoint, from_branch=from_branch)
+            except archil.ArchilApiError as e:
+                last = e
+                if getattr(e, "status", None) != 409:
+                    raise
+                if "already exists" in str(e):
+                    raise NameTaken(name) from e
+                time.sleep(0.2 * (attempt + 1))
+        raise OccError(f"could not branch {name} from {checkpoint}: {last}")
+
+    def sync(self) -> int:
+        """Pull commits made by anyone (this process or another) from Archil into the local log.
+        Returns the number of new versions."""
+        self.stats.add_api()
+        branches = self.disk.list_branches()
+        by_name = {b.branch_name: b for b in branches}
+        by_fs = {b.filesystem_id: b.branch_name for b in branches}
+        n = 0
+        while (hb := by_name.get(self._head_name(self.version + 1))) is not None:
+            v = self.version + 1
+            src = by_fs[hb.from_checkpoint_filesystem_id]
+            writes = self.diff(src, "start", hb.from_checkpoint_name)
+            self.heads[v] = Head(v, src, hb.from_checkpoint_filesystem_id, hb.from_checkpoint_name)
+            self.log.append((v, writes))
+            self.version = v
+            n += 1
+        return n
+
+    def _crash(self, point: str) -> None:
+        if self.fault == point:
+            raise SimulatedCrash(point)
+
     # ---- transactions ------------------------------------------------------
 
     def begin(self, base: int | None = None) -> "Txn":
         base = self.version if base is None else base
         if base < 0:
             raise OccError("call init() first")
+        h = self.heads[base]
         name = f"{self.prefix}-t{base}-{uuid.uuid4().hex[:8]}"
-        last = None
-        for attempt in range(20):
-            try:
-                self.stats.add_api()
-                b = self.disk.create_branch(name, self.checkpoint_name(base))
-                break
-            except archil.ArchilApiError as e:  # 409 until the checkpoint is committed
-                last = e
-                if getattr(e, "status", None) != 409:
-                    raise
-                time.sleep(0.2 * (attempt + 1))
-        else:
-            raise OccError(f"could not branch from {self.checkpoint_name(base)}: {last}")
+        b = self._create_branch(name, h.checkpoint, h.branch)
         txn = Txn(self, name, b.filesystem_id, base)
         r = self._exec(txn.fs_id, f"archil checkpoints create {W} start")
         if r.exit_code != 0:
@@ -197,20 +283,55 @@ class Store:
         return txn
 
     def commit(self, txn: "Txn") -> CommitResult:
-        """Validate against everything committed since the txn's base; apply if clean."""
+        """Validate against everything committed since the txn's base, then publish.
+
+        Publishing is one call: create the branch `<prefix>-head-<N+1>` from the checkpoint
+        that holds the new tree. Nothing shared is modified before that call, so a crash at
+        any earlier point leaves only unreferenced branches, and the head is intact.
+
+        If nothing was committed since the txn's base, its own `end` checkpoint already is
+        the new tree and the commit copies nothing. Otherwise the write set is replayed onto
+        a scratch branch of the head first.
+        """
         writes = txn.seal()
+        reads = txn.reads if self.check_reads else ReadSet()
         with self._commit_lock:
-            since = [(v, ws) for v, ws in self.log if v > txn.base_version]
-            conflicts = validate(txn.reads if self.check_reads else ReadSet(), writes, since, self.ignore)
-            if conflicts:
-                txn.state = "aborted"
-                return CommitResult(False, None, conflicts, writes, len(txn.reads))
-            new_version = self.version + 1
-            self._apply(txn, writes, new_version)
-            self.version = new_version
-            self.log.append((new_version, writes))
-            txn.state = "committed"
-            return CommitResult(True, new_version, [], writes, len(txn.reads))
+            for _ in range(50):
+                self.sync()
+                since = [(v, ws) for v, ws in self.log if v > txn.base_version]
+                conflicts = validate(reads, writes, since, self.ignore)
+                if conflicts:
+                    txn.state = "aborted"
+                    return CommitResult(False, None, conflicts, writes, len(txn.reads))
+                n = self.version
+                if txn.base_version == n:
+                    src_branch, src_fs, fast = txn.branch, txn.fs_id, True
+                else:
+                    self._crash("before_scratch")
+                    h = self.heads[n]
+                    src_branch = f"{self.prefix}-m{n + 1}-{uuid.uuid4().hex[:8]}"
+                    src_fs = self._create_branch(src_branch, h.checkpoint, h.branch).filesystem_id
+                    self._crash("after_scratch")
+                    if self.fault == "mid_replay":  # half the write set, no end checkpoint
+                        self._replay(txn.fs_id, src_fs, writes[: max(1, len(writes) // 2)],
+                                     f"archil checkpoints create {W} start", "true", "replay")
+                        raise SimulatedCrash("mid_replay")
+                    self._replay(txn.fs_id, src_fs, writes, f"archil checkpoints create {W} start",
+                                 f"archil checkpoints create {W} end", f"replay for v{n + 1}")
+                    fast = False
+                self._crash("after_replay")
+                try:
+                    self._create_branch(self._head_name(n + 1), "end", src_branch)  # the commit
+                except NameTaken:
+                    continue  # another committer published n+1 first: sync, re-validate, retry
+                self._crash("after_cas")
+                self.heads[n + 1] = Head(n + 1, src_branch, src_fs, "end")
+                self.log.append((n + 1, writes))
+                self.version = n + 1
+                self.stats.add_commit(fast)
+                txn.state = "committed"
+                return CommitResult(True, n + 1, [], writes, len(txn.reads))
+        raise OccError("commit lost the race 50 times in a row")
 
     @staticmethod
     def _manifest_chunks(writes: list[Change]) -> list[list[dict]]:
@@ -235,14 +356,17 @@ class Store:
         chunks.append(cur)
         return chunks
 
-    def _replay(self, src_fs: str, dst_fs: str, writes: list[Change], then: str, what: str) -> str:
-        """Copy a write set from one branch mount onto another, then run `then` in the last exec."""
+    def _replay(self, src_fs: str, dst_fs: str, writes: list[Change], before: str, then: str,
+                what: str) -> str:
+        """Copy a write set from one branch onto another. `before` runs first in the first
+        exec and `then` runs last in the last exec."""
         src = {"src": archil.ExecMountSpec(disk=src_fs, read_only=True)}
         chunks = self._manifest_chunks(writes)
         out = ""
         for i, chunk in enumerate(chunks):
-            cmd = (f"set -e; echo {_b64(json.dumps(chunk))} | base64 -d > /tmp/manifest.json; "
-                   f"python3 {TOOLS}/occ_vm.py apply /tmp/manifest.json /mnt/archil/src {W} >/dev/null")
+            cmd = "set -e\n" + (before + "\n" if i == 0 else "")
+            cmd += (f"echo {_b64(json.dumps(chunk))} | base64 -d > /tmp/manifest.json; "
+                    f"python3 {TOOLS}/occ_vm.py apply /tmp/manifest.json /mnt/archil/src {W} >/dev/null")
             if i == len(chunks) - 1:
                 cmd += f"\n{then}"
             r = self._exec(dst_fs, cmd, extra=src, tools=True)
@@ -250,11 +374,6 @@ class Store:
                 raise OccError(f"{what} failed: {r.stdout}\n{r.stderr}")
             out = r.stdout
         return out
-
-    def _apply(self, txn: "Txn", writes: list[Change], new_version: int) -> None:
-        self._replay(txn.fs_id, self.disk_id, writes,
-                     f"archil checkpoints create {W} {self.checkpoint_name(new_version)}",
-                     f"HEAD MAY BE DIRTY: apply for v{new_version}")
 
     def rebase(self, txn: "Txn") -> tuple["Txn", str]:
         """Move an aborted transaction onto the current head instead of discarding it.
@@ -271,6 +390,7 @@ class Store:
         # Conflicts are recomputed against everything committed up to the new base: more may
         # have landed since the failed commit, and the caller must be shown all of it.
         with self._commit_lock:
+            self.sync()
             base = self.version
             since = [(v, ws) for v, ws in self.log if txn.base_version < v <= base]
         conflicts = validate(txn.reads if self.check_reads else ReadSet(), txn.seal(), since, self.ignore)
@@ -283,28 +403,24 @@ class Store:
             q = shlex.quote(p)
             diffs.append(f"diff -ruN --exclude=__pycache__ /mnt/archil/src/{q} {W}/{q} 2>&1 "
                          f"| sed -e 's#/mnt/archil/src/#a/#' -e 's#{W}/#b/#' | head -c 4000; echo")
-        delta = self._replay(txn.fs_id, new.fs_id, txn.seal(), "set +e\n" + "\n".join(diffs), "rebase")
+        delta = self._replay(txn.fs_id, new.fs_id, txn.seal(), "true",
+                             "set +e\n" + "\n".join(diffs), "rebase")
         new.reads = txn.reads
         new.rebased_from = txn.base_version
         return new, delta[:24_000]
 
     def read_at(self, version: int, command: str) -> ExecOutput:
-        """Run an untraced, read-only command against the committed state at `version`
-        (via a throwaway branch of that checkpoint)."""
-        self.stats.add_api()
-        b = self.disk.create_branch(f"{self.prefix}-at{version}-{uuid.uuid4().hex[:6]}",
-                                    self.checkpoint_name(version))
-        r = archil.exec(disks={"w": archil.ExecMountSpec(disk=b.filesystem_id, read_only=True)},
+        """Run an untraced, read-only command against the committed tree at `version`.
+        A published branch is never written again, so its live state is that tree."""
+        r = archil.exec(disks={"w": archil.ExecMountSpec(disk=self.heads[version].fs_id, read_only=True)},
                         command=f"cd {W} && {command}")
         self.stats.add_exec(r.timing.total_ms)
         return ExecOutput(r.exit_code, r.stdout, r.stderr)
 
     def read_head(self, command: str) -> ExecOutput:
-        """Run an untraced, read-only command against the live root (for inspection)."""
-        r = archil.exec(disks={"w": archil.ExecMountSpec(disk=self.disk_id, read_only=True)},
-                        command=f"cd {W} && {command}")
-        self.stats.add_exec(r.timing.total_ms)
-        return ExecOutput(r.exit_code, r.stdout, r.stderr)
+        """Run an untraced, read-only command against the current head."""
+        self.sync()
+        return self.read_at(self.version, command)
 
 
 class Txn:

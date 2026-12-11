@@ -18,10 +18,19 @@ one agent's output depends on a file another agent changed: the two never write
 the same path, so a file-copy merge sees no conflict and commits a result that
 no serial order of the agents could have produced.
 
-In the eval below, that file-copy merge committed an inconsistent result in
-**45 of 45 trials**. Validating read sets and resuming on conflict was correct in
-**45 of 45**, and 2.3x to 2.9x faster than running the agents one at a time when
-most tasks were independent.
+Three results, all measured on live Archil:
+
+- **Isolation.** A file-copy merge is snapshot isolation. On 288 randomized
+  transactions it produced write skew in 36 of 36 pairs built to expose it and
+  left 86 paths different from any serial execution. With read-set validation,
+  the same 288 transactions matched the serial result exactly, with zero
+  differing paths.
+- **Atomicity.** A commit is one Archil API call. A commit killed at any of five
+  points leaves the head whole, and the next commit succeeds (7 of 7 crash cases).
+- **Agents.** With LLM agents, the file-copy merge committed an inconsistent
+  result in 45 of 45 trials; validating read sets and resuming on conflict was
+  correct in 45 of 45, and 2.3x to 2.9x faster than running the agents one at a
+  time when most tasks were independent.
 
 ## Quickstart
 
@@ -46,30 +55,69 @@ uv run python evals/report.py evals/results/mono-sonnet-5.5.jsonl
 uv run pytest -q                 # offline tests for the validator, tracer and runner
 ```
 
+The two correctness tests need only the Archil key and no LLM:
+
+```bash
+uv run python evals/crash_test.py                 # kill a commit at every step
+uv run python evals/isolation_test.py --rounds 12 # randomized serializability check
+```
+
 ## How it uses Archil
 
 | Step | Archil primitive |
 |---|---|
-| Head version | `archil checkpoints create`, run inside an exec on the root disk |
+| Head version N | a branch named `<prefix>-head-<N>`, created from the checkpoint that holds the tree |
 | Fork | `disk.create_branch(name, from_checkpoint)`. Each branch gets its own disk id |
 | Run | `archil.exec` on the branch id; every agent command is one exec in a fresh microVM |
 | Read set | `strace -f -y` around the command, reduced inside the VM. strace lives on a shared read-only tools disk mounted beside the branch |
 | Write set | the checkpoint diff API between a `start` and `end` checkpoint on the branch |
 | Rebase | a new branch from the head; one exec mounts the old and new branch and replays the write set |
-| Commit | one exec mounts head and branch, replays the write set, and checkpoints the head |
-| Verify | acceptance checks run on a throwaway branch of the exact checkpoint a task committed at |
+| Commit | `disk.create_branch("<prefix>-head-<N+1>", ...)`. Archil rejects a duplicate branch name, so this is a compare-and-swap |
+| Commit log | the list of head branches; each one's write set is re-read with the diff API |
+| Verify | acceptance checks run read-only on the exact branch a task committed |
 
 Everything is disks, branches, checkpoints and exec. There are no sandboxes and no
-state outside Archil except an in-memory commit log.
+state outside Archil: the commit log is the set of head branches.
 
 ## Design
 
 ### Transactions
 
-`Store` treats the latest `v<N>` checkpoint on the root disk as the head.
-`store.begin()` forks a branch from it. `txn.exec(cmd)` runs a command on the
-branch under strace. `store.commit(txn)` checkpoints the branch, fetches its
-write set from the diff API, validates, and applies. Commits are serialized.
+Version N is a (branch, checkpoint) pair. `store.begin()` forks a branch from the
+head's checkpoint. `txn.exec(cmd)` runs a command on the branch under strace.
+`store.commit(txn)` checkpoints the branch, fetches its write set from the diff
+API, validates, and publishes.
+
+### Commit is a compare-and-swap on a branch name
+
+Archil has no merge, no reset and no way to repoint a disk, so an earlier version
+of this project copied each write set onto the live root and then checkpointed
+it. A crash in the middle left the root half-written.
+
+The commit now never touches anything shared:
+
+1. **Validate** against every version committed since the transaction's base.
+2. **Build the new tree off to the side.** If nothing was committed since the
+   base, the transaction's own `end` checkpoint already is the new tree and
+   nothing is copied. Otherwise fork a scratch branch from the head, replay the
+   write set onto it, and checkpoint it.
+3. **Publish** with one call: create the branch `<prefix>-head-<N+1>` from that
+   checkpoint. Branch names are unique per disk and a duplicate is rejected with
+   a 409, so of any number of concurrent committers exactly one creates the
+   name. The loser re-reads the log, re-validates and retries.
+
+Measured: 12 threads racing to create one branch name produced 1 success and 11
+conflicts. A chain of 25 branches-of-branches showed no slowdown in fork, exec or
+read latency.
+
+Consequences:
+
+- **Crash-atomic.** A crash before step 3 leaves unreferenced branches and an
+  untouched head. Step 3 is a single request.
+- **Durable log.** `Store.open(disk_id, prefix)` rebuilds the commit log by
+  listing head branches and diffing each one's `start..end`.
+- **No coordinator.** Several orchestrator processes can commit to one disk.
+  The in-process lock only saves wasted work; it is not what makes commits safe.
 
 The agent never reports what it read. Its only tool is bash, and every bash call
 goes through `txn.exec`, so the read set is recorded underneath it.
@@ -132,7 +180,66 @@ Resumes run one at a time. Run in parallel they invalidate each other in rounds,
 which costs O(n^2) attempts; serialized, n conflicting tasks cost at most n
 resumes. First-run commits are not blocked by this.
 
-## Results
+## Correctness tests
+
+Both run on live Archil with scripted transactions and no LLM.
+Raw output: `evals/results/isolation_seed*.json`, `evals/results/crash_test.json`.
+
+### Isolation
+
+`evals/isolation_test.py` runs rounds of eight concurrent transactions, split
+across **two independent `Store` objects on one disk** so every commit goes
+through the compare-and-swap. The transactions are deterministic functions of
+what they read:
+
+| Transaction | Reads | Writes | Exposes |
+|---|---|---|---|
+| transfer | two accounts | both | lost update |
+| guarded withdraw | both halves of a pair | one half | write skew |
+| total / weighted sum | all accounts | a new file | stale derived data |
+| create flag | nothing | a new file in `flags/` | (the phantom's cause) |
+| count flags | the `flags/` listing | a new file | phantom |
+
+Because they are deterministic there is an exact oracle: replay the committed
+transactions one at a time, in commit order, on an in-memory model, and compare
+the model with the real head. Any differing path is an anomaly.
+
+3 seeds x 12 rounds, 288 transactions per mode:
+
+| Mode | Committed | Aborts and retries | Write-skew pairs violated | Paths differing from serial replay | Runs equal to serial |
+|---|---|---|---|---|---|
+| write-only (file-copy merge) | 288/288 | 23 | 36 of 36 | 86 | 0 of 3 |
+| read + write validation | 288/288 | 166 | 0 of 36 | 0 | 3 of 3 |
+
+The file-copy merge is first-committer-wins on write sets, which is snapshot
+isolation: it prevented lost updates (the account total stayed at 400 in every
+run) and allowed write skew, stale derived data and phantoms. Read-set validation
+removed all three, at the price of 166 retries against 23.
+
+This checks final-state equivalence to the commit order for these workloads. It
+is not a general history checker in the sense of Jepsen's Elle, and three runs
+finding no anomaly is evidence, not proof.
+
+### Crash safety
+
+`evals/crash_test.py` kills a commit at each step (an exception injected in the
+committer; for `mid_replay`, half the write set is copied first). A fresh
+`Store.open()` then plays the restarted process.
+
+| Commit path | Crash point | Head after restart | Whole? | Next commit |
+|---|---|---|---|---|
+| merge | before scratch branch | version before | yes | ok |
+| merge | after scratch branch | version before | yes | ok |
+| merge | halfway through replay | version before | yes | ok |
+| merge | after replay, before publish | version before | yes | ok |
+| merge | after publish | version after | yes | ok |
+| zero-copy | before publish | version before | yes | ok |
+| zero-copy | after publish | version after | yes | ok |
+
+The crash is simulated in the orchestrator, not by killing an Archil exec or
+the network mid-request.
+
+## Agent results
 
 Two scenarios, four modes, five trials per model and mode. 180 trials, about
 9,300 exec calls. Full per-model table: [evals/RESULTS.md](evals/RESULTS.md).
@@ -172,6 +279,11 @@ package each, one writes an index of all of them. 4 models, 20 trials per mode.
 
 Speedup ranges are across models (mean serial wall time over mean mode wall time).
 
+These 180 trials were run on the earlier commit path (replay onto the root, then
+checkpoint). Validation and rebase are unchanged; a one-trial pilot of both
+scenarios on the new commit path gave the same pattern but the tables were not
+re-measured.
+
 Models, via OpenRouter: `anthropic/claude-sonnet-5.5`, `openai/gpt-5.6-terra`,
 `qwen/qwen4-35b-a3b`, `deepseek/deepseek-v4.1-flash`, and on shop only
 `z-ai/glm-5.3`. The pattern was the same for all of them.
@@ -191,19 +303,20 @@ Models, via OpenRouter: `anthropic/claude-sonnet-5.5`, `openai/gpt-5.6-terra`,
 
 ## Limits
 
-- **Commit is not crash-atomic.** The write set is replayed onto the live root
-  and then checkpointed. If that exec dies midway the root holds a partial write
-  set and the store stops. See the note below for the fix this needs.
+- **The root disk is not the head.** Mounting the disk directly shows version 0.
+  The current tree is on the newest head branch, which `store.read_head()`
+  mounts. Archil cannot repoint a disk at a branch; see the note below.
+- **Branches accumulate.** Each transaction, rebase and merge commit creates a
+  branch, plus one head branch per version, and branches cannot be deleted
+  individually. Reopening a store costs one diff per version.
+- **Every version adds a level of branch-of-branch.** No slowdown was visible
+  at depth 25; deeper chains were not measured.
 - **No content hashes.** Two branches writing identical bytes to one path
   conflict.
 - **Symlinks are not resolved** when matching read and write paths.
-- **The commit log is in memory.** A store cannot be reopened in a new process.
-- **Tracing covers the mount path only**, through syscalls strace sees. Reads
-  that an earlier exec cached outside the disk do not exist here, because every
-  exec is a fresh VM, but an agent that remembers a file's contents in its own
-  context and acts on it later is covered only by the original read.
-- **Branches accumulate.** Each transaction and each rebase creates a branch,
-  and branches cannot be deleted individually.
+- **Tracing covers the mount path only**, through syscalls strace sees. An agent
+  that remembers a file's contents in its own context and acts on it later is
+  covered only by the original read.
 - **One exec per agent command**, capped at 5 minutes and 100 KiB of command
   text. Large write sets are replayed in chunks.
 
@@ -230,18 +343,20 @@ Observed while building this, with guesses marked as guesses.
   return a read-only error until the mount holds a checkout (`queue_ms`) or is
   mounted `conditional`. Agent mounts here use `queue_ms`, since each branch has
   exactly one writer.
-- **There is no way back.** No merge, no reset-to-checkpoint, no promote-branch,
-  no branch delete. That is the wall this project runs into: a commit has to
-  mutate the live root, so it cannot be atomic. The primitive that would fix it
-  is small: *atomically repoint a disk's head to a checkpoint of one of its
-  branches*. Then a commit becomes "build the merged tree on a scratch branch,
-  checkpoint it, swap the pointer", and a crash leaves garbage on a branch
-  nobody reads.
+- **Branch names are the only compare-and-swap.** There is no merge, no
+  reset-to-checkpoint, no promote-branch and no branch delete, so nothing can
+  atomically change what a disk "is". What Archil does guarantee is that a branch
+  name is unique per disk, and that turned out to be enough to build an atomic
+  commit and a durable log on. The cost is that the head lives on a branch, not
+  on the disk people mount. The primitive that would close the gap is small:
+  *atomically repoint a disk's root at a checkpoint of one of its branches*,
+  ideally conditional on the current root. Then the merged tree is what every
+  mount sees, and old branches could be collected.
 - **Read sets belong in the file system.** strace in the guest works, but it
   costs a ptrace stop per syscall and a tools disk. Archil's FUSE client already
   sees every lookup, open and readdir on the mount. A per-mount "record the
   paths this session observed" switch would give exact read sets, including
-  failed lookups, for close to nothing. With that and the head swap above,
+  failed lookups, for close to nothing. With that and the root repoint above,
   exec-as-transaction could be a platform feature rather than a library.
 
 ## Layout
@@ -252,6 +367,6 @@ src/archil_occ/validate.py   conflict rules
 src/archil_occ/vm/occ_vm.py  runs in the microVM: strace reducer, write-set replay
 src/archil_occ/agent.py      LLM agent loop with a single traced bash tool
 src/archil_occ/runner.py     parallel tasks, retry, rebase-and-resume
-evals/                       scenarios, harness, report, results
+evals/                       agent scenarios and harness, isolation test, crash test, results
 examples/                    scripted demo, LLM agent demo, seed repos
 ```
