@@ -10,6 +10,8 @@ instead of being thrown away.
 
 Built for the Archil Holiday Hackathon (Dec 2026).
 
+**Demo video (2.5 minutes): https://youtu.be/BfPhK2cYS8E**
+
 ## Why
 
 Archil's checkpoints and branches diverge and never rejoin. The obvious way to
